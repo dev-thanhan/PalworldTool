@@ -5,6 +5,7 @@
 - Hoán đổi nhân vật giữa 2 tài khoản (đổi chéo PlayerUId trong Level.sav và Players/*.sav)
 - Khôi phục bản sao lưu
 - Xuất / nhập bản đồ đã khám phá (LocalData.sav, nằm trên máy từng người chơi)
+- Cài / gỡ mod PalMapSync (UE4SS): cả đội cùng được mở điểm dịch chuyển và nhận EXP khi đang chơi
 
 Chạy không tham số để mở menu. Dòng lệnh:
   pal_tool.py list
@@ -12,6 +13,7 @@ Chạy không tham số để mở menu. Dòng lệnh:
   pal_tool.py restore
   pal_tool.py export-map [--out-dir <thư mục>]
   pal_tool.py import-map <file> [--yes]
+  pal_tool.py mod-status | mod-install | mod-uninstall [--remove-ue4ss]  [--game-dir <thư mục game>]
 Tuỳ chọn: --world <thư mục world>  --backup-dir <thư mục sao lưu>
 """
 import argparse
@@ -28,6 +30,8 @@ import zlib
 
 SAVE_ROOT = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Pal", "Saved", "SaveGames")
 DEFAULT_BACKUP_DIR = os.path.join(os.path.expanduser("~"), "PalworldBackup")
+# Thư mục chứa file cấu hình: cạnh file .exe khi đóng gói (PyInstaller), cạnh file .py khi chạy thường.
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 
 
 # ---------------------------------------------------------------- nén / giải nén
@@ -375,6 +379,485 @@ def import_map(world, src, backup_dir):
     return True
 
 
+# ---------------------------------------------------------------- mod PalMapSync (UE4SS)
+# Mod Lua chạy trong game của HOST (hoặc dedicated server): khi một người mở điểm dịch chuyển,
+# cả đội cùng được mở điểm đó và nhận EXP tương ứng. Cần UE4SS bản dành cho Palworld.
+
+UE4SS_TAG = "palworld-4.0.0"
+UE4SS_URL = f"https://github.com/Okaetsu/RE-UE4SS/releases/download/{UE4SS_TAG}/UE4SS-Palworld.zip"
+UE4SS_SHA256 = "442b24c696413a4309c8ab3320f3e4b783144ab326e241e021c790b94d4ce53d"
+MOD_NAME = "PalMapSync"
+UE4SS_RECORD = "paltool_ue4ss.json"  # danh sách file UE4SS do tool cài (để gỡ đúng những file đó)
+MOD_SRC = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "mod", MOD_NAME)
+GAME_EXES = {"Palworld": ("Palworld-Win64-Shipping.exe",),
+             "PalServer": ("PalServer-Win64-Shipping-Cmd.exe", "PalServer-Win64-Shipping.exe",
+                           "PalServer-Win64-Test-Cmd.exe")}
+MOD_DEFAULTS = {"share_exp": True, "exp_multiplier": 1.0, "catch_up": True}
+
+
+def steam_libraries():
+    roots = []
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
+            roots.append(os.path.normpath(winreg.QueryValueEx(k, "SteamPath")[0]))
+    except (ImportError, OSError):
+        pass
+    roots.append(r"C:\Program Files (x86)\Steam")
+    libs = []
+    for r in roots:
+        libs.append(r)
+        try:
+            with open(os.path.join(r, "steamapps", "libraryfolders.vdf"), encoding="utf-8") as f:
+                libs += [m.replace("\\\\", "\\") for m in re.findall(r'"path"\s+"([^"]+)"', f.read())]
+        except OSError:
+            pass
+    out = []
+    for lib in libs:
+        lib = os.path.normcase(os.path.normpath(lib))
+        if lib not in out:
+            out.append(lib)
+    return out
+
+
+def win64_of(game_root):
+    """Thư mục Pal/Binaries/Win64 nếu game_root là thư mục cài Palworld hoặc PalServer."""
+    w = os.path.join(game_root, "Pal", "Binaries", "Win64")
+    for exes in GAME_EXES.values():
+        if any(os.path.isfile(os.path.join(w, e)) for e in exes):
+            return w
+    return None
+
+
+def find_game_installs():
+    found = []
+    extra = load_settings().get("game_dirs", [])
+    cands = [os.path.join(lib, "steamapps", "common", app) for lib in steam_libraries() for app in GAME_EXES]
+    for root in extra + cands:
+        w = win64_of(root)
+        if w and os.path.normcase(w) not in [os.path.normcase(x) for x in found]:
+            found.append(w)
+    return found
+
+
+def game_root_of(win64):
+    return os.path.dirname(os.path.dirname(os.path.dirname(win64)))
+
+
+def ue4ss_layout(win64):
+    """(kiểu, thư mục gốc UE4SS). kiểu: official (bộ nạp mod của game) / manual / legacy / None."""
+    official = os.path.join(game_root_of(win64), "Mods", "NativeMods", "UE4SS")
+    if os.path.isfile(os.path.join(official, "UE4SS.dll")):
+        return "official", official
+    manual = os.path.join(win64, "ue4ss")
+    if os.path.isfile(os.path.join(manual, "UE4SS.dll")):
+        return "manual", manual
+    if os.path.isfile(os.path.join(win64, "UE4SS.dll")):
+        return "legacy", win64
+    return None, manual
+
+
+def mod_version(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            m = re.search(r'local VERSION = "([^"]+)"', f.read())
+        return m.group(1) if m else "?"
+    except OSError:
+        return None
+
+
+def mod_status(win64):
+    kind, base = ue4ss_layout(win64)
+    mod_dir = os.path.join(base, "Mods", MOD_NAME)
+    rec = os.path.join(base, UE4SS_RECORD)
+    return {"kind": kind, "base": base, "mod_dir": mod_dir,
+            "mod_version": mod_version(os.path.join(mod_dir, "Scripts", "main.lua")),
+            "ue4ss_by_tool": os.path.isfile(rec), "record": rec,
+            "server": not os.path.isfile(os.path.join(win64, GAME_EXES["Palworld"][0]))}
+
+
+def mod_config():
+    return {**MOD_DEFAULTS, **load_settings().get("mod_config", {})}
+
+
+def write_mod_config(mod_dir, cfg):
+    def lua(v):
+        return ("true" if v else "false") if isinstance(v, bool) else repr(v)
+    with open(os.path.join(MOD_SRC, "Scripts", "config.lua"), encoding="utf-8") as f:
+        text = f.read()
+    for k, v in cfg.items():
+        text = re.sub(rf"(\n\s*{k}\s*=\s*)[^,\n]+", lambda m: m.group(1) + lua(v), text)
+    write_atomic(os.path.join(mod_dir, "Scripts", "config.lua"), text.encode("utf-8"))
+
+
+def set_mods_txt(base, enabled):
+    """Bật/tắt dòng 'PalMapSync : 1' trong Mods/mods.txt (enabled=None: xoá dòng)."""
+    path = os.path.join(base, "Mods", "mods.txt")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        if enabled is None:
+            return
+        lines = []
+    lines = [ln for ln in lines if not re.match(rf"\s*{MOD_NAME}\s*:", ln)]
+    if enabled is not None:
+        entry = f"{MOD_NAME} : {1 if enabled else 0}"
+        idx = next((i for i, ln in enumerate(lines) if ln.strip().lower().startswith("; built-in keybinds")),
+                   len(lines))
+        lines.insert(idx, entry)
+    write_atomic(path, ("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def download_ue4ss():
+    import hashlib
+    import urllib.request
+    print(f"Đang tải UE4SS ({UE4SS_TAG}) từ GitHub...")
+    req = urllib.request.Request(UE4SS_URL, headers={"User-Agent": "PalTool"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        data = r.read()
+    if hashlib.sha256(data).hexdigest() != UE4SS_SHA256:
+        raise RuntimeError("File UE4SS tải về không đúng bản đã kiểm tra (sai mã SHA-256), huỷ cài.")
+    return data
+
+
+def install_ue4ss(win64, data):
+    import io
+    import zipfile
+    created = []
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for info in z.infolist():
+            name = info.filename.replace("\\", "/")
+            if info.is_dir() or ".." in name.split("/") or name.startswith("/") or ":" in name:
+                continue
+            if name != "dwmapi.dll" and not name.startswith("ue4ss/"):
+                continue
+            dst = os.path.join(win64, *name.split("/"))
+            if os.path.exists(dst):
+                continue  # không ghi đè file người dùng đã có
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with z.open(info) as src, open(dst, "wb") as out:
+                shutil.copyfileobj(src, out)
+            created.append(os.path.relpath(dst, win64))
+    rec = {"tag": UE4SS_TAG, "installed": datetime.datetime.now().isoformat(timespec="seconds"),
+           "files": created}
+    write_atomic(os.path.join(win64, "ue4ss", UE4SS_RECORD),
+                 json.dumps(rec, ensure_ascii=False, indent=2).encode("utf-8"))
+    print(f"Đã cài UE4SS ({len(created)} file) vào {win64}")
+
+
+def install_mod(win64, cfg=None):
+    if not ensure_game_closed():
+        return False
+    st = mod_status(win64)
+    if st["kind"] is None:
+        install_ue4ss(win64, download_ue4ss())
+        st = mod_status(win64)
+    elif st["kind"] == "official":
+        print("Dùng UE4SS của bộ nạp mod chính thức trong game (Mods/NativeMods/UE4SS).")
+    mod_dir = st["mod_dir"]
+    os.makedirs(os.path.join(mod_dir, "Scripts"), exist_ok=True)
+    with open(os.path.join(MOD_SRC, "Scripts", "main.lua"), "rb") as f:
+        write_atomic(os.path.join(mod_dir, "Scripts", "main.lua"), f.read())
+    write_mod_config(mod_dir, cfg or mod_config())
+    write_atomic(os.path.join(mod_dir, "enabled.txt"), b"")
+    set_mods_txt(st["base"], True)
+    print(f"Đã cài mod {MOD_NAME} {mod_version(os.path.join(mod_dir, 'Scripts', 'main.lua'))} vào:\n  {mod_dir}")
+    print("Chỉ máy HOST (người tạo phòng) hoặc máy chạy server cần cài. Mở game là mod tự chạy.")
+    return True
+
+
+def _remove_empty_dirs(top):
+    for d, _, _ in sorted(os.walk(top), key=lambda t: -len(t[0])):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+
+
+def uninstall_ue4ss(win64, st):
+    with open(st["record"], encoding="utf-8") as f:
+        rec = json.load(f)
+    base = os.path.join(win64, "ue4ss")
+    n = 0
+    for rel in rec.get("files", []):
+        p = os.path.normpath(os.path.join(win64, rel))
+        if os.path.commonpath([p, win64]) != os.path.normpath(win64):
+            continue
+        if os.path.isfile(p):
+            os.remove(p)
+            n += 1
+    for extra in ("UE4SS.log", UE4SS_RECORD):
+        p = os.path.join(base, extra)
+        if os.path.isfile(p):
+            os.remove(p)
+    _remove_empty_dirs(base)
+    print(f"Đã gỡ UE4SS ({n} file do tool cài).")
+    if os.path.isdir(base):
+        print(f"Còn lại file không do tool cài trong {base} (mod khác của bạn?), tool để nguyên.")
+
+
+def uninstall_mod(win64, remove_ue4ss=None):
+    if not ensure_game_closed():
+        return False
+    st = mod_status(win64)
+    if os.path.isfile(os.path.join(st["mod_dir"], DIAG_NAME)):
+        try:
+            upload_mod_diag([win64], quiet=True)
+        except RuntimeError as e:
+            print(f"(Chưa gửi được nhật ký mod trước khi gỡ: {e})")
+    if os.path.isdir(st["mod_dir"]):
+        shutil.rmtree(st["mod_dir"])
+        print(f"Đã gỡ mod {MOD_NAME}.")
+    else:
+        print(f"Mod {MOD_NAME} chưa được cài.")
+    if st["kind"]:
+        set_mods_txt(st["base"], None)
+    if st["ue4ss_by_tool"] and st["kind"] == "manual":
+        others = [d for d in os.listdir(os.path.join(st["base"], "Mods"))
+                  if os.path.isdir(os.path.join(st["base"], "Mods", d))]
+        if remove_ue4ss is None:
+            print("UE4SS do tool cài. Gỡ UE4SS thì mọi mod Lua khác (nếu có) cũng ngừng chạy.")
+            remove_ue4ss = input("Gỡ luôn UE4SS? (y/n): ").strip().lower() == "y"
+        if remove_ue4ss:
+            uninstall_ue4ss(win64, st)
+        else:
+            print(f"Giữ UE4SS ({len(others)} thư mục mod).")
+    return True
+
+
+# ---- nhật ký chẩn đoán của mod (diag.jsonl) -> bảng mod_events trên dữ liệu chung
+# Mod ghi lại những điều chưa xác minh (cách đọc/ghi nào chạy, EXP có lên cấp, điểm có bị mất...).
+# Bảng mod_events chỉ cho thêm, không ai đọc được bằng khoá công khai.
+
+DIAG_NAME = "diag.jsonl"
+KIND_RE = re.compile(r"^[a-z_]{2,30}$")
+UID_RE = re.compile(r"^[0-9A-Za-z_-]{6,80}$")
+
+
+def game_build(win64):
+    root = game_root_of(win64)
+    steamapps = os.path.dirname(os.path.dirname(root))
+    for f in glob.glob(os.path.join(steamapps, "appmanifest_*.acf")):
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        m = re.search(r'"installdir"\s+"([^"]+)"', text)
+        if m and m.group(1).lower() == os.path.basename(root).lower():
+            b = re.search(r'"buildid"\s+"(\d+)"', text)
+            return b.group(1) if b else None
+    return None
+
+
+def cloud_insert(table, rows):
+    """Thêm nhiều dòng; dòng đã có (trùng event_uid, do lần gửi trước bị ngắt giữa chừng) thì bỏ qua."""
+    try:
+        cloud_request("POST", f"/{table}", rows, prefer="return=minimal")
+        return len(rows)
+    except RuntimeError as e:
+        if "(409)" not in str(e):
+            raise
+    n = 0
+    for r in rows:
+        try:
+            cloud_request("POST", f"/{table}", [r], prefer="return=minimal")
+            n += 1
+        except RuntimeError as e:
+            if "(409)" not in str(e):
+                raise
+    return n
+
+
+def diag_row(r, build, me):
+    data = r.get("d") if isinstance(r.get("d"), dict) else {}
+    data = {**data, "tick": r.get("tick")}
+    text = json.dumps(data, ensure_ascii=False)
+    if len(text.encode("utf-8")) > 7900:
+        data = {"truncated": True, "size": len(text), "tick": r.get("tick")}
+    try:
+        t = datetime.datetime.fromtimestamp(int(r["t"]), datetime.timezone.utc).isoformat()
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        t = None
+    row = {"event_uid": str(r.get("id", "")), "event_time": t, "session": str(r.get("s", ""))[:40],
+           "mod_version": str(r.get("v", ""))[:20], "game_build": build, "kind": str(r.get("k", "")),
+           "data": data, "uploader_steam": me if me and STEAM_RE.fullmatch(me) else None}
+    if not UID_RE.fullmatch(row["event_uid"]) or not KIND_RE.fullmatch(row["kind"]):
+        return None
+    return row
+
+
+def upload_mod_diag(games=None, note=None, quiet=False):
+    """Gửi phần diag.jsonl chưa gửi của mọi bản game có cài mod. Trả về số sự kiện đã gửi."""
+    settings = load_settings()
+    sent = settings.setdefault("mod_diag_sent", {})
+    me = my_steam_id()
+    total = 0
+    for win64 in games if games is not None else find_game_installs():
+        st = mod_status(win64)
+        path = os.path.join(st["mod_dir"], DIAG_NAME)
+        if not os.path.isfile(path):
+            continue
+        key = os.path.normcase(path)
+        size = os.path.getsize(path)
+        off = sent.get(key, 0)
+        if size < off:  # file bị xoá / cài lại mod
+            off = 0
+        if size == off:
+            continue
+        with open(path, "rb") as f:
+            f.seek(off)
+            chunk = f.read()
+        end = chunk.rfind(b"\n") + 1  # bỏ dòng cuối nếu game đang ghi dở
+        if end == 0:
+            continue
+        build = game_build(win64)
+        rows = []
+        for line in chunk[:end].splitlines():
+            try:
+                row = diag_row(json.loads(line.decode("utf-8", "replace")), build, me)
+            except ValueError:
+                row = None
+            if row:
+                rows.append(row)
+        for i in range(0, len(rows), 200):
+            total += cloud_insert("mod_events", rows[i:i + 200])
+        sent[key] = off + end
+        save_settings(settings)
+    if note:
+        cloud_insert("mod_events", [{
+            "event_uid": "note-" + os.urandom(8).hex(), "kind": "note",
+            "event_time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "uploader_steam": me if me and STEAM_RE.fullmatch(me) else None,
+            "data": {"text": note[:2000]}}])
+        total += 1
+    if not quiet:
+        print(f"Đã gửi {total} sự kiện nhật ký mod lên dữ liệu chung." if total
+              else "Không có nhật ký mod mới để gửi.")
+    return total
+
+
+def mod_log_lines(win64, n=30):
+    st = mod_status(win64)
+    try:
+        with open(os.path.join(st["base"], "UE4SS.log"), encoding="utf-8", errors="replace") as f:
+            lines = [ln.rstrip() for ln in f if "[PalMapSync]" in ln]
+    except OSError:
+        return None
+    return lines[-n:]
+
+
+def print_mod_status(win64):
+    st = mod_status(win64)
+    cfg = mod_config()
+    kinds = {None: "chưa có", "official": "có (bộ nạp mod chính thức của game)",
+             "manual": "có" + (f" (tool cài)" if st["ue4ss_by_tool"] else " (đã có sẵn, không do tool cài)"),
+             "legacy": "có (kiểu cài cũ)"}
+    print(f"Game:  {game_root_of(win64)}" + ("  [server]" if st["server"] else ""))
+    print(f"UE4SS: {kinds[st['kind']]}")
+    if st["mod_version"]:
+        print(f"Mod:   đã cài {MOD_NAME} {st['mod_version']}")
+    else:
+        print("Mod:   chưa cài")
+    print(f"Cài đặt: chia EXP {'BẬT' if cfg['share_exp'] else 'TẮT'}, hệ số {cfg['exp_multiplier']}, "
+          f"bù điểm cho người vào sau {'BẬT' if cfg['catch_up'] else 'TẮT'}")
+
+
+def choose_game_dir():
+    games = find_game_installs()
+    for i, g in enumerate(games, 1):
+        print(f"  {i}. {game_root_of(g)}")
+    print(f"  {len(games) + 1}. Nhập đường dẫn thư mục game khác")
+    k = choose(len(games) + 1)
+    if k is None:
+        return None
+    if k < len(games):
+        return games[k]
+    root = input("Đường dẫn thư mục game (thư mục chứa Palworld.exe hoặc PalServer.exe): ").strip().strip('"')
+    w = win64_of(root)
+    if not w:
+        print("!! Không thấy game trong thư mục này.")
+        return None
+    s = load_settings()
+    s["game_dirs"] = list(dict.fromkeys(s.get("game_dirs", []) + [root]))
+    save_settings(s)
+    return w
+
+
+def edit_mod_config():
+    cfg = mod_config()
+    cfg["share_exp"] = input(f"Chia EXP cho cả đội? (y/n, hiện {'y' if cfg['share_exp'] else 'n'}): "
+                             ).strip().lower() not in ("n", "no")
+    if cfg["share_exp"]:
+        v = input(f"Hệ số EXP (1 = bằng người mở, 0.5 = một nửa; Enter giữ {cfg['exp_multiplier']}): ").strip()
+        try:
+            if v:
+                cfg["exp_multiplier"] = max(0.0, min(10.0, float(v.replace(",", "."))))
+        except ValueError:
+            print("Giá trị không hợp lệ, giữ nguyên.")
+    cfg["catch_up"] = input(f"Bù điểm cả đội đã mở cho người vào sau? (y/n, hiện {'y' if cfg['catch_up'] else 'n'}): "
+                            ).strip().lower() not in ("n", "no")
+    s = load_settings()
+    s["mod_config"] = cfg
+    save_settings(s)
+    return cfg
+
+
+def mod_menu():
+    games = find_game_installs()
+    win64 = games[0] if len(games) == 1 else (choose_game_dir() if games else None)
+    if not win64:
+        print("Không tìm thấy thư mục cài Palworld.")
+        win64 = choose_game_dir()
+        if not win64:
+            return
+    while True:
+        print(f"\n--- Mod đồng bộ điểm dịch chuyển ({MOD_NAME}) ---")
+        print("Khi một người mở điểm dịch chuyển, cả đội cùng được mở và nhận EXP. Boss vẫn riêng.")
+        print_mod_status(win64)
+        print("  1. Cài / cập nhật mod")
+        print("  2. Gỡ mod")
+        print("  3. Đổi cài đặt (chia EXP, hệ số, bù điểm)")
+        print("  4. Xem nhật ký mod (để kiểm tra mod có chạy không)")
+        print("  5. Chọn thư mục game khác")
+        print("  6. Gửi nhật ký chẩn đoán lên dữ liệu chung (kèm ghi chú nếu muốn)")
+        print("  0. Quay lại")
+        c = input("Chọn: ").strip()
+        try:
+            if c == "1":
+                install_mod(win64)
+            elif c == "2":
+                uninstall_mod(win64)
+            elif c == "3":
+                cfg = edit_mod_config()
+                st = mod_status(win64)
+                if st["mod_version"] and ensure_game_closed():
+                    write_mod_config(st["mod_dir"], cfg)
+                    print("Đã lưu, có hiệu lực từ lần mở game sau.")
+                else:
+                    print("Đã lưu, sẽ dùng khi cài mod.")
+            elif c == "4":
+                lines = mod_log_lines(win64)
+                if lines is None:
+                    print("Chưa có nhật ký (chưa mở game sau khi cài, hoặc UE4SS chưa chạy).")
+                elif not lines:
+                    print("UE4SS có chạy nhưng chưa thấy dòng nào của mod.")
+                else:
+                    print("\n".join(lines))
+            elif c == "5":
+                win64 = choose_game_dir() or win64
+            elif c == "6":
+                print("Ghi chú giúp sửa mod, ví dụ: 'bạn bè thấy điểm mới ngay / phải vào lại mới thấy /")
+                print("không thấy', 'có lên cấp không'. Enter để bỏ qua.")
+                note = input("Ghi chú: ").strip()
+                upload_mod_diag([win64], note=note or None)
+            elif c == "0" or c == "":
+                return
+        except (OSError, ValueError, RuntimeError) as e:
+            print(f"!! Lỗi: {e}")
+
+
 # ---------------------------------------------------------------- chọn world / menu
 
 def choose(n, prompt="Số (Enter để huỷ): "):
@@ -623,7 +1106,7 @@ def steam_label(steam_id):
     return f"{steam_id} ({nick})" if nick else steam_id
 
 
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 
 
 def load_settings():
@@ -660,7 +1143,7 @@ def auto_sync(ask=True):
         if not ask:
             return
         print("\nTool có thể TỰ ĐỘNG gửi lên dữ liệu chung: các SteamID trên máy này, tên thế giới, guild,")
-        print("ai ở thế giới nào và tên nhân vật. Không bao giờ gửi file save.")
+        print("ai ở thế giới nào, tên nhân vật và nhật ký chẩn đoán của mod (nếu có cài). Không bao giờ gửi file save.")
         s["auto_sync"] = input("Bật tự động đồng bộ? (Y/n): ").strip().lower() != "n"
         save_settings(s)
         print("Đã " + ("bật" if s["auto_sync"] else "tắt") + " tự động đồng bộ (đổi lại ở mục 13).")
@@ -670,6 +1153,10 @@ def auto_sync(ask=True):
         cloud_sync(changed_only=True)
     except RuntimeError as e:
         print(f"(Tự động đồng bộ thất bại, sẽ thử lại lần sau: {e})")
+    try:
+        upload_mod_diag(quiet=True)
+    except (RuntimeError, OSError) as e:
+        print(f"(Gửi nhật ký mod thất bại, sẽ thử lại lần sau: {e})")
 
 
 def cloud_sync(changed_only=False):
@@ -854,7 +1341,7 @@ def set_steam_nickname():
 
 
 # Tên tự đặt dự phòng khi không có mạng: lưu trong file của tool (không ghi vào save game).
-NAMES_FILE =os.path.join(os.path.dirname(os.path.abspath(__file__)), "world_names.json")
+NAMES_FILE = os.path.join(APP_DIR, "world_names.json")
 
 
 def load_names():
@@ -983,9 +1470,14 @@ def menu(world, backup_dir):
         print(" 12. Guild (team) của thế giới này: xem và đặt tên")
         auto_on = load_settings().get("auto_sync")
         print(f" 13. Tự động đồng bộ: {'BẬT' if auto_on else 'TẮT'} (chọn để đổi)")
+        print("  --- Mod ---")
+        print(" 14. Mod đồng bộ điểm dịch chuyển cho cả đội: cài / gỡ / xem trạng thái")
         print("  0. Thoát")
         c = input("Chọn: ").strip()
         try:
+            if c == "14":
+                mod_menu()
+                continue
             if c == "13":
                 s = load_settings()
                 s["auto_sync"] = not s.get("auto_sync")
@@ -1091,13 +1583,33 @@ def input(prompt=""):  # noqa: A001 - bỏ BOM nếu dữ liệu được dán/�
 
 def main():
     ap = argparse.ArgumentParser(description="Palworld save tool")
-    ap.add_argument("cmd", nargs="?", choices=["list", "swap", "restore", "export-map", "import-map"])
+    ap.add_argument("cmd", nargs="?", choices=["list", "swap", "restore", "export-map", "import-map",
+                                               "mod-install", "mod-uninstall", "mod-status"])
     ap.add_argument("players", nargs="*", help="swap: 2 người chơi; import-map: đường dẫn file bản đồ")
     ap.add_argument("--world")
     ap.add_argument("--backup-dir", default=DEFAULT_BACKUP_DIR)
     ap.add_argument("--out-dir", help="export-map: thư mục lưu file (mặc định Desktop)")
     ap.add_argument("--yes", action="store_true", help="không hỏi xác nhận")
+    ap.add_argument("--game-dir", help="mod-*: thư mục cài Palworld / PalServer")
+    ap.add_argument("--remove-ue4ss", action="store_true", help="mod-uninstall: gỡ luôn UE4SS do tool cài")
     a = ap.parse_args()
+    if a.cmd and a.cmd.startswith("mod-"):
+        if a.game_dir:
+            win64 = win64_of(a.game_dir.strip('"'))
+            if not win64:
+                sys.exit(f"Không thấy Palworld / PalServer trong: {a.game_dir}")
+        else:
+            games = find_game_installs()
+            if len(games) != 1:
+                sys.exit("Không xác định được thư mục game, hãy thêm --game-dir \"<thư mục>\"")
+            win64 = games[0]
+        if a.cmd == "mod-status":
+            print_mod_status(win64)
+        elif a.cmd == "mod-install":
+            sys.exit(0 if install_mod(win64) else 1)
+        else:
+            sys.exit(0 if uninstall_mod(win64, remove_ue4ss=a.remove_ue4ss) else 1)
+        return
     world = pick_world(a.world)
     if not os.path.isdir(world):
         sys.exit(f"Không tìm thấy thư mục world: {world}")
@@ -1137,10 +1649,46 @@ def main():
             auto_sync(ask=False)
 
 
+def _setup_console():
+    """Bản .exe không có PalTool.bat lo phần UTF-8: tự bật để in được tiếng Việt."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
+        except (OSError, AttributeError):
+            pass
+    for st in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            st.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+
+
+def _pause_if_frozen():
+    """Bản .exe mở bằng nháy đúp: giữ cửa sổ lại như lệnh pause trong PalTool.bat."""
+    if getattr(sys, "frozen", False) and len(sys.argv) == 1:
+        try:
+            _input("Nhấn Enter để đóng...")
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+
 if __name__ == "__main__":
+    _setup_console()
+    code = 0
     try:
         main()
     except (EOFError, KeyboardInterrupt):
         print()
     except (ValueError, RuntimeError, OSError) as e:
-        sys.exit(f"!! Lỗi: {e}")
+        print(f"!! Lỗi: {e}", file=sys.stderr)
+        code = 1
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+            code = 1
+        else:
+            code = e.code or 0
+    _pause_if_frozen()
+    sys.exit(code)
